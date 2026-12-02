@@ -19,8 +19,7 @@ export type CodexExecArgs = {
   images?: string[];
   // --model
   model?: string;
-  // --sandbox
-  sandboxMode?: SandboxMode;
+  
   // --cd
   workingDirectory?: string;
   // --add-dir

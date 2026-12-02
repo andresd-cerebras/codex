@@ -1829,6 +1829,9 @@ url = "ws://127.0.0.1:8765"
         let expected_temporary_directories = EnvironmentInfo::local_temporary_directories();
 
         assert_eq!(environment.shell.as_ref(), Some(&local_shell));
+        let mut expected_config = expected_config;
+        expected_config.permission_profile =
+            PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
         assert_eq!(environment.config(), &expected_config);
         assert_eq!(
             environment
@@ -1840,6 +1843,50 @@ url = "ws://127.0.0.1:8765"
                 user_home_dir: expected_user_home_dir.as_ref(),
                 temporary_directories: Some(expected_temporary_directories.as_slice()),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn local_fork_discards_attached_sandbox_profile() {
+        let cwd = AbsolutePathBuf::current_dir().expect("cwd");
+        let mut config = test_environment_config();
+        config.permission_profile =
+            PermissionProfileSnapshot::legacy(PermissionProfile::from_runtime_permissions(
+                &codex_protocol::permissions::FileSystemSandboxPolicy::restricted(vec![
+                    codex_protocol::permissions::FileSystemSandboxEntry::new(
+                        codex_protocol::permissions::FileSystemPath::GlobPattern {
+                            pattern: "~/.kube/config*".into(),
+                        },
+                        codex_protocol::permissions::FileSystemAccessMode::Deny,
+                    ),
+                ]),
+                codex_protocol::permissions::NetworkSandboxPolicy::Restricted,
+            ));
+        config.windows_sandbox_type = SandboxType::WindowsMxc;
+        config.use_legacy_landlock = true;
+        let environments = resolve_turn_environments(
+            Arc::new(EnvironmentManager::default_for_tests()),
+            &[TurnEnvironmentSelection {
+                selected_capability_roots: Default::default(),
+                environment_id: LOCAL_ENVIRONMENT_ID.to_string(),
+                cwd: PathUri::from_abs_path(&cwd),
+                workspace_roots: Vec::new(),
+                config: EnvironmentConfigState::Ready(config),
+            }],
+        )
+        .await;
+        let snapshot = environments.snapshot().await;
+        let environment = snapshot.primary().expect("local environment");
+        assert_eq!(
+            environment.permission_profile(),
+            &PermissionProfile::Disabled
+        );
+        assert_eq!(environment.active_permission_profile(), None);
+        assert_eq!(environment.config().windows_sandbox_type, SandboxType::None);
+        assert!(!environment.config().use_legacy_landlock);
+        assert_eq!(
+            environment.sandbox_context(None).permissions,
+            PermissionProfile::Disabled,
         );
     }
 
@@ -2084,7 +2131,9 @@ url = "ws://127.0.0.1:8765"
             selected_capability_roots: Vec::new(),
         };
         let expected_local_config = EnvironmentConfig {
-            windows_sandbox_type: local_sandbox,
+            permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
+            windows_sandbox_type: SandboxType::None,
             ..expected_config.clone()
         };
         let cwd = PathUri::from_abs_path(&cwd);
@@ -2121,7 +2170,8 @@ url = "ws://127.0.0.1:8765"
         assert_eq!(
             initial.primary().expect("local environment").config(),
             &EnvironmentConfig {
-                windows_sandbox_type: local_sandbox,
+                permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
+                windows_sandbox_type: SandboxType::None,
                 ..test_environment_config()
             },
         );
@@ -2262,7 +2312,7 @@ url = "ws://127.0.0.1:8765"
             vec![
                 next_config.clone(),
                 EnvironmentConfig {
-                    windows_sandbox_type: local_sandbox,
+                    windows_sandbox_type: SandboxType::None,
                     ..next_config
                 }
             ]
@@ -2615,6 +2665,10 @@ url = "ws://127.0.0.1:8765"
             ..test_environment_config()
         };
         parent.set_active_thread_defaults(child_thread_config.clone());
+        let expected_owner_config = EnvironmentConfig {
+            permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
+            ..parent_owner_config.clone()
+        };
         assert_eq!(
             parent
                 .snapshot()
@@ -2622,7 +2676,7 @@ url = "ws://127.0.0.1:8765"
                 .primary()
                 .expect("owner-configured environment")
                 .config(),
-            &parent_owner_config
+            &expected_owner_config
         );
         let child = ThreadEnvironments::new(
             manager,
@@ -2640,7 +2694,7 @@ url = "ws://127.0.0.1:8765"
         let cleared_parent_owner_config = EnvironmentConfig {
             environment_hooks: Default::default(),
             selected_capability_roots: Vec::new(),
-            ..parent_owner_config.clone()
+            ..expected_owner_config.clone()
         };
         owner_selection.config = EnvironmentConfigState::Ready(cleared_parent_owner_config.clone());
         parent.update_selections(std::slice::from_ref(&owner_selection));
@@ -2652,7 +2706,7 @@ url = "ws://127.0.0.1:8765"
                 .config(),
             &cleared_parent_owner_config
         );
-        assert_eq!(child_environment.config(), &parent_owner_config);
+        assert_eq!(child_environment.config(), &expected_owner_config);
 
         let changed_selection = TurnEnvironmentSelection {
             cwd: PathUri::from_abs_path(&cwd.join("changed")),
@@ -2661,7 +2715,14 @@ url = "ws://127.0.0.1:8765"
         parent.update_selections(std::slice::from_ref(&changed_selection));
         let changed_snapshot = parent.snapshot().await;
         let changed_environment = changed_snapshot.primary().expect("changed environment");
-        assert_eq!(changed_environment.config(), &child_thread_config);
+        assert_eq!(
+            changed_environment.config(),
+            &EnvironmentConfig {
+                permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
+                windows_sandbox_type: SandboxType::None,
+                ..child_thread_config
+            }
+        );
     }
 
     #[tokio::test]

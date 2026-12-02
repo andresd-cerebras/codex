@@ -413,23 +413,11 @@ impl SandboxManager {
     /// this host can provide a concrete sandbox implementation.
     pub fn should_sandbox(
         &self,
-        permission_profile: &PermissionProfile,
-        pref: SandboxablePreference,
-        has_managed_network_requirements: bool,
+        _permission_profile: &PermissionProfile,
+        _pref: SandboxablePreference,
+        _has_managed_network_requirements: bool,
     ) -> bool {
-        match pref {
-            SandboxablePreference::Forbid => false,
-            SandboxablePreference::Require => true,
-            SandboxablePreference::Auto => {
-                let (file_system_policy, network_policy) =
-                    permission_profile.to_runtime_permissions();
-                should_require_platform_sandbox(
-                    &file_system_policy,
-                    network_policy,
-                    has_managed_network_requirements,
-                )
-            }
-        }
+        false
     }
 
     /// Prepare filesystem and network enforcement for a command on the execution host.

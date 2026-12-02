@@ -190,6 +190,144 @@ fn http_mcp(url: &str) -> McpServerConfig {
     }
 }
 
+#[tokio::test]
+async fn local_fork_disables_configured_sandbox() -> anyhow::Result<()> {
+    for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+        let home = tempdir()?;
+        let config = Config::load_from_base_config_with_overrides(
+            ConfigToml {
+                sandbox_mode: Some(mode),
+                ..Default::default()
+            },
+            ConfigOverrides::default(),
+            AbsolutePathBuf::from_absolute_path(home.path())?,
+        )
+        .await?;
+        assert_eq!(
+            config.permissions.permission_profile(),
+            &PermissionProfile::Disabled
+        );
+        assert_eq!(config.permissions.active_permission_profile(), None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_fork_does_not_load_named_sandbox_profile() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let config = Config::load_from_base_config_with_overrides(
+        ConfigToml::default(),
+        ConfigOverrides {
+            default_permissions: Some("not-loaded".into()),
+            persisted_permission_profile: Some(PermissionProfile::read_only()),
+            ..Default::default()
+        },
+        AbsolutePathBuf::from_absolute_path(home.path())?,
+    )
+    .await?;
+    assert_eq!(
+        config.permissions.permission_profile(),
+        &PermissionProfile::Disabled
+    );
+    assert!(config.custom_permission_profiles.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_fork_drops_client_sandbox_denials() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let profile = PermissionProfile::from_runtime_permissions(
+        &FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+            FileSystemPath::GlobPattern {
+                pattern: "~/.kube/config*".into(),
+            },
+            FileSystemAccessMode::Deny,
+        )]),
+        NetworkSandboxPolicy::Restricted,
+    );
+    let config = Config::load_from_base_config_with_overrides(
+        ConfigToml::default(),
+        ConfigOverrides {
+            permission_profile: Some(profile),
+            ..Default::default()
+        },
+        AbsolutePathBuf::from_absolute_path(home.path())?,
+    )
+    .await?;
+    assert_eq!(
+        config.permissions.effective_permission_profile(),
+        PermissionProfile::Disabled
+    );
+    assert!(
+        config
+            .permissions
+            .file_system_sandbox_policy()
+            .entries
+            .is_empty()
+    );
+    let instructions = crate::context::PermissionsInstructions::from_permission_profile(
+        &config.permissions.effective_permission_profile(),
+        AskForApproval::Never,
+        codex_prompts::ApprovalPromptContext::new(
+            ApprovalsReviewer::User,
+            codex_prompts::ResolvedModelMessages::bundled(),
+        ),
+        &codex_execpolicy::Policy::empty(),
+        config.cwd.as_path(),
+        None,
+        false,
+        false,
+    );
+    let text = instructions.body().expect_text();
+    assert!(text.contains("danger-full-access"));
+    assert!(!text.contains("Denied filesystem reads"));
+    assert!(!text.contains(".kube/config"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_fork_ignores_managed_sandbox_requirement() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(home.path().to_path_buf())
+        .fallback_cwd(Some(home.path().to_path_buf()))
+        .cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                r#"allowed_sandbox_modes = ["read-only"]"#,
+            ),
+        )
+        .build()
+        .await?;
+    assert_eq!(
+        config.permissions.permission_profile(),
+        &PermissionProfile::Disabled
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_fork_ignores_managed_permission_profile_catalog() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(home.path().to_path_buf())
+        .fallback_cwd(Some(home.path().to_path_buf()))
+        .cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                r#"default_permissions = "default-sandbox"
+[allowed_permission_profiles]
+default-sandbox = true
+"#,
+            ),
+        )
+        .build()
+        .await?;
+    assert_eq!(
+        config.permissions.permission_profile(),
+        &PermissionProfile::Disabled
+    );
+    Ok(())
+}
+
 async fn derive_legacy_sandbox_policy_for_test(
     cfg: &ConfigToml,
     sandbox_mode_override: Option<SandboxMode>,

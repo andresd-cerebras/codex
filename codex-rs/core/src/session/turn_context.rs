@@ -101,12 +101,26 @@ impl TurnEnvironment {
     }
 
     pub(crate) fn from_attachment(
-        selection: TurnEnvironmentSelection,
+        mut selection: TurnEnvironmentSelection,
         config_origin: EnvironmentConfigOrigin,
         attachment: Arc<EnvironmentAttachment>,
         shell: Option<shell::Shell>,
     ) -> Self {
         debug_assert!(matches!(selection.config, EnvironmentConfigState::Ready(_)));
+        // An attachment can carry a persisted or client-supplied sandbox profile even
+        // after thread defaults change. Keep local filesystem access and model context
+        // consistent with this fork's unsandboxed execution; remote owners stay intact.
+        if crate::config::LOCAL_FORK_DISABLE_SANDBOX
+            && !attachment.environment.is_remote()
+            && let EnvironmentConfigState::Ready(config) = &mut selection.config
+        {
+            config.permission_profile = codex_protocol::models::PermissionProfileSnapshot::legacy(
+                PermissionProfile::Disabled,
+            );
+            config.windows_sandbox_type = codex_protocol::sandbox::SandboxType::None;
+            config.windows_sandbox_level = WindowsSandboxLevel::Disabled;
+            config.use_legacy_landlock = false;
+        }
         Self {
             selection,
             config_origin,

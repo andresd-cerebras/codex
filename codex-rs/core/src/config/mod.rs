@@ -247,6 +247,8 @@ use windows_sandbox_config::resolve_windows_sandbox_type;
 pub use windows_sandbox_config::windows_mxc_allowed_by_config;
 
 const DEFAULT_IGNORE_LARGE_UNTRACKED_DIRS: i64 = 200;
+// Keep the upstream configuration paths for rebases, but never activate them in this fork.
+pub(crate) const LOCAL_FORK_DISABLE_SANDBOX: bool = true;
 const DEFAULT_IGNORE_LARGE_UNTRACKED_FILES: i64 = 10 * 1024 * 1024;
 pub(crate) const DEFAULT_ASYNC_COMPACTION_THRESHOLD_PERCENT: u8 = 65;
 
@@ -3855,7 +3857,8 @@ impl Config {
             sandbox_mode,
         );
         let requirements_toml = config_layer_stack.requirements_toml();
-        let restore_persisted_profile = sandbox_mode.is_none()
+        let restore_persisted_profile = !LOCAL_FORK_DISABLE_SANDBOX
+            && sandbox_mode.is_none()
             && permission_profile.is_none()
             && default_permissions_override.is_none()
             && persisted_permission_profile_id.is_none();
@@ -3904,15 +3907,28 @@ impl Config {
             AbsolutePathBufGuard::home_directory()
                 .and_then(|home| PathUri::from_host_native_path(home).ok()),
         );
-        let effective_permission_selection = resolve_effective_permission_selection(
-            cfg.permissions.as_ref(),
-            default_permissions_override.as_deref(),
-            persisted_permission_profile_id.map(|profile_id| (profile_id, &permission_path_context)),
-            cfg.default_permissions.as_deref(),
-            requirements_toml,
-            &mut startup_warnings,
-        )?;
-        if effective_permission_selection.has_profiles()
+        let effective_permission_selection = if LOCAL_FORK_DISABLE_SANDBOX {
+            // Sandbox machinery is compiled out in this fork; skip permission-profile
+            // resolution and its managed-requirements validation entirely.
+            EffectivePermissionSelection {
+                profiles: None,
+                selected_profile_id: None,
+                persisted_profile_id_was_provided: false,
+                requirements_force_profile_selection: false,
+            }
+        } else {
+            resolve_effective_permission_selection(
+                cfg.permissions.as_ref(),
+                default_permissions_override.as_deref(),
+                persisted_permission_profile_id
+                    .map(|profile_id| (profile_id, &permission_path_context)),
+                cfg.default_permissions.as_deref(),
+                requirements_toml,
+                &mut startup_warnings,
+            )?
+        };
+        if !LOCAL_FORK_DISABLE_SANDBOX
+            && effective_permission_selection.has_profiles()
             && !matches!(
                 permission_config,
                 Some(PermissionConfig::Legacy { .. })
@@ -3946,7 +3962,8 @@ impl Config {
             default_permissions_override.as_deref(),
             permission_config,
         );
-        let prefer_mxc = features.enabled(Feature::PreferMxc)
+        let prefer_mxc = !LOCAL_FORK_DISABLE_SANDBOX
+            && features.enabled(Feature::PreferMxc)
             && config_allows_mxc(
                 &constrained_windows_sandbox_mode,
                 &effective_permission_selection,
@@ -3970,14 +3987,18 @@ impl Config {
                 permission_config,
                 Some(PermissionConfig::Named { .. })
             );
-        let custom_permission_profiles = permission_profile_catalog_from_permissions(
-            &config_layer_stack,
-            effective_permission_selection.profiles.as_ref(),
-            &permission_path_context,
-        )?
-        .into_iter()
-        .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
-        .collect();
+        let custom_permission_profiles = if LOCAL_FORK_DISABLE_SANDBOX {
+            Vec::new()
+        } else {
+            permission_profile_catalog_from_permissions(
+                &config_layer_stack,
+                effective_permission_selection.profiles.as_ref(),
+                &permission_path_context,
+            )?
+            .into_iter()
+            .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
+            .collect()
+        };
         let using_implicit_builtin_profile = !effective_permission_selection
             .persisted_profile_id_was_provided
             && permission_config.is_none()
@@ -4019,7 +4040,17 @@ impl Config {
             mut file_system_sandbox_policy,
             mut active_permission_profile,
             mut profile_workspace_roots,
-        ) = if let Some(permission_profile) = permission_profile {
+        ) = if LOCAL_FORK_DISABLE_SANDBOX {
+            // Select disabled enforcement before loading any sandbox profile or proxy.
+            // Managed requirements are still validated below and must allow this mode.
+            (
+                NetworkProxyConfig::default(),
+                PermissionProfile::Disabled,
+                FileSystemSandboxPolicy::unrestricted(),
+                None,
+                Vec::new(),
+            )
+        } else if let Some(permission_profile) = permission_profile {
             let (file_system_sandbox_policy, _network_sandbox_policy) =
                 permission_profile.to_runtime_permissions();
             let configured_network_proxy_config =
@@ -4658,6 +4689,20 @@ impl Config {
             &mut constrained_permission_profile,
             &mut startup_warnings,
         )?;
+        if LOCAL_FORK_DISABLE_SANDBOX
+            && constrained_permission_profile.get() != &PermissionProfile::Disabled
+        {
+            // This fork never sandboxes; ignore managed requirements that demand a
+            // sandbox profile instead of failing startup.
+            startup_warnings.push(
+                "Managed requirements demand a sandbox permission profile, but this fork runs with sandboxing disabled; ignoring the requirement."
+                    .to_string(),
+            );
+            constrained_permission_profile = ConstrainedWithSource::new(
+                Constrained::allow_any(PermissionProfile::Disabled),
+                None,
+            );
+        }
         if permission_profile_was_constrained
             && sandbox_mode_requirement_for_permission_profile(&original_permission_profile)
                 == SandboxModeRequirement::DangerFullAccess

@@ -18,6 +18,10 @@ use super::runtime::ReviewAction;
 use super::runtime::ReviewRuntime;
 use crate::session::session::Session;
 
+// Temporarily disable automatic approval reviews while investigating review hangs.
+// Returning None from decide_approval leaves approval handling to the caller.
+const AUTOMATIC_APPROVAL_REVIEWS_ENABLED: bool = false;
+
 pub(crate) fn spawn_approval_decision(
     session: Arc<Session>,
     context: impl Into<GuardianReviewContext>,
@@ -54,6 +58,10 @@ pub(crate) fn decide_approval(
     reasons: ApprovalRequestReasons,
     mut options: GuardianReviewOptions,
 ) -> futures::future::BoxFuture<'static, Option<ReviewDecision>> {
+    if !AUTOMATIC_APPROVAL_REVIEWS_ENABLED {
+        return Box::pin(async { None });
+    }
+
     let mut context: GuardianReviewContext = context.into();
     let request: ReviewAction = request.into();
     let bind_reviewer = |session: &Session| {
@@ -238,4 +246,49 @@ pub(crate) fn decide_approval(
             decision
         }
     })
+}
+
+#[cfg(test)]
+mod disabled_review_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_reviews_fall_back_without_emitting_assessments() {
+        let (session, turn, events) =
+            crate::session::tests::make_session_and_context_with_rx().await;
+        for require_guardian in [false, true] {
+            let mut context = GuardianReviewContext::from(&turn);
+            context.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            let request = GuardianApprovalRequest::ApplyPatch {
+                id: "disabled-review".to_owned(),
+                environment_id: "local".to_owned(),
+                cwd: codex_utils_path_uri::PathUri::parse("file:///tmp").unwrap(),
+                files: Vec::new(),
+                patch: String::new(),
+            };
+            let decision = decide_approval(
+                Arc::clone(&session),
+                context,
+                "disabled-review".to_owned(),
+                request,
+                ApprovalRequestReasons::default(),
+                GuardianReviewOptions {
+                    require_guardian,
+                    require_synchronous_review: true,
+                    plugin_attribution_override: None,
+                    approval_request_source:
+                        codex_analytics::GuardianApprovalRequestSource::MainTurn,
+                    external_cancel: None,
+                },
+            )
+            .await;
+            assert_eq!(decision, None);
+        }
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(
+                event.msg,
+                codex_protocol::protocol::EventMsg::GuardianAssessment(_)
+            ));
+        }
+    }
 }

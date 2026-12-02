@@ -10,6 +10,7 @@ use codex_protocol::sandbox::SandboxOverride;
 use codex_sandboxing::FileContentsChecker;
 use codex_sandboxing::SandboxExecRequest;
 use codex_sandboxing::SandboxType;
+use codex_sandboxing::SandboxablePreference;
 use core_test_support::PathBufExt;
 use core_test_support::PathExt;
 use pretty_assertions::assert_eq;

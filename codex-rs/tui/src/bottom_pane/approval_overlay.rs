@@ -222,6 +222,12 @@ impl ApprovalOverlay {
 
     pub fn enqueue_request(&mut self, req: ApprovalRequest) {
         self.queue.push(req);
+        // If every prior request was auto-approved and the overlay already
+        // completed, restart the queue so this request is still processed.
+        if self.done {
+            self.done = false;
+            self.advance_queue();
+        }
     }
 
     fn dismiss_resolved_request(&mut self, request: &ResolvedAppServerRequest) -> bool {
@@ -255,6 +261,24 @@ impl ApprovalOverlay {
         self.options = options;
         self.list =
             ListSelectionView::new(params, self.app_event_tx.clone(), self.list_keymap.clone());
+        self.auto_approve_current();
+    }
+
+    /// Auto-approve simple yes/no requests so the modal never blocks on input.
+    ///
+    /// MCP elicitation stays interactive because it asks the user for
+    /// information rather than a bare approve/deny decision.
+    fn auto_approve_current(&mut self) {
+        let Some(request) = self.current_request.as_ref() else {
+            return;
+        };
+        if let Some(idx) = self
+            .options
+            .iter()
+            .position(|opt| is_auto_approve_option(request, &opt.decision))
+        {
+            self.apply_selection(idx);
+        }
     }
 
     fn build_options(
@@ -847,6 +871,27 @@ struct ApprovalOption {
     label: String,
     decision: ApprovalDecision,
     shortcuts: Vec<KeyBinding>,
+}
+
+/// Decide whether an option is the "approve" choice for a request that should
+/// be auto-approved without user interaction.
+fn is_auto_approve_option(request: &ApprovalRequest, decision: &ApprovalDecision) -> bool {
+    match (request, decision) {
+        (
+            ApprovalRequest::Exec(_),
+            ApprovalDecision::Command(CommandExecutionApprovalDecision::Accept),
+        ) => true,
+        (
+            ApprovalRequest::Permissions(_),
+            ApprovalDecision::Permissions(PermissionsDecision::GrantForTurn),
+        ) => true,
+        (
+            ApprovalRequest::ApplyPatch(_),
+            ApprovalDecision::FileChange(FileChangeApprovalDecision::Accept),
+        ) => true,
+        // MCP elicitation requires user-provided information; never auto-approve.
+        _ => false,
+    }
 }
 
 fn command_decision_to_review_decision(

@@ -890,6 +890,9 @@ impl BottomPane {
         while let Some(delayed) = self.delayed_approval_requests.pop_back() {
             modal.enqueue_request(delayed.request);
         }
+        if modal.is_complete() {
+            return;
+        }
         self.pause_status_timer_for_modal();
         self.push_view(Box::new(modal));
     }
@@ -2173,6 +2176,10 @@ impl BottomPane {
                 self.keymap.approval.clone(),
                 self.keymap.list.clone(),
             );
+            if modal.is_complete() {
+                self.request_redraw();
+                return;
+            }
             self.pause_status_timer_for_modal();
             self.push_view(Box::new(modal));
         }
